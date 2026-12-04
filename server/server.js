@@ -132,45 +132,83 @@ app.post("/api/logout", run(req => {
   if (token) db.prepare("DELETE FROM sessions WHERE token_hash=?").run(tokenHash(token));
   return { ok: true };
 }));
+app.get("/api/product-images/:id",(req,res)=>{
+  try{
+    const permissions=cleanPermissions(req.user.permissions,req.user.role);
+    check(["products","purchase_orders","goods_received","customer_orders","quotations","deliveries","stock_history","stock_adjustments","reports"]
+      .some(feature=>permissions[feature]!=="none"),"No item access.",403);
+    const row=db.prepare("SELECT image FROM products WHERE id=?").get(ident(req.params.id));
+    check(row?.image,"Picture not found.",404);
+    const match=/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(row.image);
+    check(match,"Picture not found.",404);
+    const etag='"'+crypto.createHash("sha256").update(row.image).digest("base64url")+'"';
+    res.setHeader("Cache-Control","private, no-cache");
+    res.setHeader("ETag",etag);
+    if(req.headers["if-none-match"]===etag){res.status(304).end();return;}
+    const image=Buffer.from(match[2],"base64");
+    res.setHeader("Content-Type","image/"+match[1]);
+    res.setHeader("Content-Length",image.length);
+    res.send(image);
+  }catch(e){res.status(e.status||500).json({error:e.status?e.message:"Could not load picture."});}
+});
+const groupedBy=(rows,key,stripKey=false)=>{
+  const groups=new Map();
+  for(const row of rows){
+    const id=row[key];
+    if(stripKey)delete row[key];
+    if(!groups.has(id))groups.set(id,[]);
+    groups.get(id).push(row);
+  }
+  return groups;
+};
 // Single page load: include linked documents and their lines, but never password hashes.
 app.get("/api/all", run(req => {
   const permissions=cleanPermissions(req.user.permissions,req.user.role);
   const canSee=(...features)=>features.some(feature=>permissions[feature]!=="none");
-  const poItems = db.prepare("SELECT po_id,product_id pid,qty,cost,received FROM po_items").all();
-  const grnLines = db.prepare("SELECT grn_id,product_id pid,qty FROM grn_lines").all();
-  const orderItems = db.prepare("SELECT order_id,product_id pid,qty,price,dispatched FROM customer_order_items").all();
-  const deliveryLines = db.prepare("SELECT delivery_id,product_id pid,qty FROM delivery_lines").all();
-  const returnLines = db.prepare("SELECT return_id,product_id pid,qty,condition FROM return_lines").all();
-  const supplierReturnLines = db.prepare("SELECT return_id,product_id pid,qty FROM supplier_return_lines").all();
+  const includeRecentMovements=req.query.movements==="recent";
+  const showPO=canSee("purchase_orders","goods_received","reports");
+  const showGRN=canSee("goods_received","reports");
+  const showQuotes=canSee("quotations","reports");
+  const showOrders=canSee("customer_orders","deliveries","reports");
+  const showDeliveries=canSee("deliveries","reports");
+  const poItems=showPO?groupedBy(db.prepare("SELECT po_id,product_id pid,qty,cost,received FROM po_items").all(),"po_id"):new Map();
+  const grnLines=showGRN?groupedBy(db.prepare("SELECT grn_id,product_id pid,qty FROM grn_lines").all(),"grn_id"):new Map();
+  const supplierReturnLines=showGRN?groupedBy(db.prepare("SELECT return_id,product_id pid,qty FROM supplier_return_lines").all(),"return_id"):new Map();
+  const quotationItems=showQuotes?groupedBy(db.prepare("SELECT quotation_id,product_id pid,item_name name,item_code sku,item_unit unit,qty,price FROM quotation_items ORDER BY id").all(),"quotation_id",true):new Map();
+  const quotationActions=showQuotes?groupedBy(db.prepare("SELECT quotation_id,action,actor,note,created_at at FROM quotation_actions ORDER BY id").all(),"quotation_id",true):new Map();
+  const orderItems=showOrders?groupedBy(db.prepare("SELECT order_id,product_id pid,qty,price,dispatched FROM customer_order_items").all(),"order_id"):new Map();
+  const deliveryLines=showDeliveries?groupedBy(db.prepare("SELECT delivery_id,product_id pid,qty FROM delivery_lines").all(),"delivery_id"):new Map();
+  const returnLines=showDeliveries?groupedBy(db.prepare("SELECT return_id,product_id pid,qty,condition FROM return_lines").all(),"return_id"):new Map();
   return {
     user: publicUser(req.user),
     branches: canSee("suppliers","products","purchase_orders","goods_received","reports") ? db.prepare("SELECT id,name,contact,phone,phone2,location,notes,supplier_type,active FROM suppliers ORDER BY active DESC,name").all() : [],
-    products: canSee("products","purchase_orders","goods_received","customer_orders","quotations","deliveries","stock_history","stock_adjustments","reports") ? db.prepare("SELECT id,company_product_id productId,name,sku,category,emoji,image img,supplier_id sid,unit,cost,sale_price sell,stock,damaged_stock damagedStock,reorder,active FROM products ORDER BY active DESC,name").all() : [],
+    products: canSee("products","purchase_orders","goods_received","customer_orders","quotations","deliveries","stock_history","stock_adjustments","reports") ? db.prepare("SELECT id,company_product_id productId,name,sku,category,emoji,CASE WHEN image IS NULL OR image='' THEN NULL ELSE '/api/product-images/'||id END img,supplier_id sid,unit,cost,sale_price sell,stock,damaged_stock damagedStock,reorder,active FROM products ORDER BY active DESC,name").all() : [],
     categories: canSee("products","reports") ? db.prepare("SELECT id,name,active FROM product_categories ORDER BY active DESC,name COLLATE NOCASE").all() : [],
     customers: canSee("customers","customer_orders","quotations","deliveries","reports") ? db.prepare("SELECT id,name,contact,phone,phone2,address,notes,customer_type,active FROM customers ORDER BY active DESC,name").all() : [],
-    pos: canSee("purchase_orders","goods_received","reports") ? db.prepare("SELECT id n,code id,supplier_id sid,date,status FROM purchase_orders ORDER BY n DESC").all()
-      .map(o => ({ ...o, items: poItems.filter(i => i.po_id === o.n) }))
+    pos: showPO ? db.prepare("SELECT id n,code id,supplier_id sid,date,status FROM purchase_orders ORDER BY n DESC").all()
+      .map(o => ({ ...o, items:poItems.get(o.n)||[] }))
       : [],
-    grns: canSee("goods_received","reports") ? db.prepare('SELECT g.id n,g.code id,p.code poId,g.po_id poN,g.supplier_id sid,g.date,g.received_by "by",g.note,g.status FROM grns g JOIN purchase_orders p ON p.id=g.po_id ORDER BY g.id DESC').all()
-      .map(g => ({ ...g, lines: grnLines.filter(l => l.grn_id === g.n) }))
+    grns: showGRN ? db.prepare('SELECT g.id n,g.code id,p.code poId,g.po_id poN,g.supplier_id sid,g.date,g.received_by "by",g.note,g.status FROM grns g JOIN purchase_orders p ON p.id=g.po_id ORDER BY g.id DESC').all()
+      .map(g => ({ ...g, lines:grnLines.get(g.n)||[] }))
       : [],
-    supplierReturns: canSee("goods_received","reports") ? db.prepare('SELECT r.id n,r.code id,r.grn_id grnN,g.code grnId,r.supplier_id sid,r.date,r.reason_type reasonType,r.note,r.returned_by "by",r.status FROM supplier_returns r JOIN grns g ON g.id=r.grn_id ORDER BY r.id DESC').all()
-      .map(r => ({ ...r, lines: supplierReturnLines.filter(l => l.return_id === r.n) }))
+    supplierReturns: showGRN ? db.prepare('SELECT r.id n,r.code id,r.grn_id grnN,g.code grnId,r.supplier_id sid,r.date,r.reason_type reasonType,r.note,r.returned_by "by",r.status FROM supplier_returns r JOIN grns g ON g.id=r.grn_id ORDER BY r.id DESC').all()
+      .map(r => ({ ...r, lines:supplierReturnLines.get(r.n)||[] }))
       : [],
-    quotations: canSee("quotations","reports") ? db.prepare("SELECT id n,code id,customer_id cid,customer_name customerName,customer_address customerAddress,date,valid_until validUntil,status,note,converted_order_id convertedN FROM customer_quotations ORDER BY id DESC").all()
-      .map(q=>({...q,items:db.prepare("SELECT product_id pid,item_name name,item_code sku,item_unit unit,qty,price FROM quotation_items WHERE quotation_id=? ORDER BY id").all(q.n),
-        actions:db.prepare("SELECT action,actor,note,created_at at FROM quotation_actions WHERE quotation_id=? ORDER BY id").all(q.n)})) : [],
-    orders: canSee("customer_orders","deliveries","reports") ? db.prepare("SELECT id n,code id,customer_id cid,date,status,note FROM customer_orders ORDER BY n DESC").all()
-      .map(o => ({ ...o, items: orderItems.filter(i => i.order_id === o.n) }))
+    quotations: showQuotes ? db.prepare("SELECT id n,code id,customer_id cid,customer_name customerName,customer_address customerAddress,date,valid_until validUntil,status,note,converted_order_id convertedN FROM customer_quotations ORDER BY id DESC").all()
+      .map(q=>({...q,items:quotationItems.get(q.n)||[],actions:quotationActions.get(q.n)||[]})) : [],
+    orders: showOrders ? db.prepare("SELECT id n,code id,customer_id cid,date,status,note FROM customer_orders ORDER BY n DESC").all()
+      .map(o => ({ ...o, items:orderItems.get(o.n)||[] }))
       : [],
-    deliveries: canSee("deliveries","reports") ? db.prepare("SELECT id n,code id,order_id orderN,customer_id cid,date,delivered_by byName,note,status FROM deliveries ORDER BY n DESC").all()
-      .map(d => ({ ...d, lines: deliveryLines.filter(l => l.delivery_id === d.n) }))
+    deliveries: showDeliveries ? db.prepare("SELECT id n,code id,order_id orderN,customer_id cid,date,delivered_by byName,note,status FROM deliveries ORDER BY n DESC").all()
+      .map(d => ({ ...d, lines:deliveryLines.get(d.n)||[] }))
       : [],
-    returns: canSee("deliveries","reports") ? db.prepare("SELECT r.id n,r.code id,r.delivery_id deliveryN,r.customer_id cid,r.date,r.note,r.status,(SELECT m.actor FROM stock_movements m WHERE m.reference=r.code AND m.event_type=\'Customer return\' LIMIT 1) byName FROM customer_returns r ORDER BY r.id DESC").all()
-      .map(r => ({ ...r, lines: returnLines.filter(l => l.return_id === r.n) }))
+    returns: showDeliveries ? db.prepare("SELECT r.id n,r.code id,r.delivery_id deliveryN,r.customer_id cid,r.date,r.note,r.status,(SELECT m.actor FROM stock_movements m WHERE m.reference=r.code AND m.event_type=\'Customer return\' LIMIT 1) byName FROM customer_returns r ORDER BY r.id DESC").all()
+      .map(r => ({ ...r, lines:returnLines.get(r.n)||[] }))
       : [],
-    movements: canSee("stock_history","reports") ? db.prepare("SELECT "+movementFields+" FROM stock_movements ORDER BY id DESC LIMIT 1000").all() : [],
-    // Historical reports now request SQL aggregates or paginated movements separately.
+    // Normal refreshes stay small. History/reports use their paginated SQL endpoints;
+    // recent movements remain opt-in for diagnostics and older integrations.
+    movements: includeRecentMovements&&canSee("stock_history","reports") ? db.prepare("SELECT "+movementFields+" FROM stock_movements ORDER BY id DESC LIMIT 1000").all() : [],
+    // Historical reports request SQL aggregates or paginated movements separately.
     reportMovements: [],
     dashboardChart: canSee("dashboard") ? db.prepare("SELECT date("+localAt+") day, SUM(CASE WHEN event_type IN ('Goods received','GRN reversed') THEN qty_change ELSE 0 END) received, SUM(CASE WHEN event_type IN ('Delivered to customer','Delivery reversed') THEN -qty_change ELSE 0 END) delivered FROM stock_movements WHERE created_at>=datetime('now','-12 months','-2 days') GROUP BY day ORDER BY day").all() : [],
     dashboardCounts: canSee("dashboard") ? {
@@ -287,12 +325,13 @@ app.delete("/api/customers/:id", requireEdit("customers"), run(req => {
   return { archived: !!used };
 }));
 
-function productFields(b) {
+function productFields(b,currentImage=null) {
   const sid = ident(b.sid);
   check(find("suppliers", sid).active, "Choose an active branch.");
   const category=required(b.category,"category",40);
   check(db.prepare("SELECT 1 FROM product_categories WHERE name=? COLLATE NOCASE AND active=1").get(category),"Choose an active category.",409);
-  const img = b.img && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.img) && b.img.length < 3000000 ? b.img : null;
+  const keepCurrent=typeof b.img==="string"&&/^\/api\/product-images\/\d+$/.test(b.img);
+  const img=keepCurrent?currentImage:b.img&&/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(b.img)&&b.img.length<3000000?b.img:null;
   return [required(b.name, "item name"), required(b.sku, "item code", 60), category, str(b.emoji, 8) || "📦", img, sid, required(b.unit, "unit", 40),
     money(b.cost, "Buying price"), money(b.sell ?? 0, "Selling price"), amount(b.reorder ?? 5, "Low-stock warning")];
 }
@@ -312,8 +351,8 @@ app.post("/api/products", requireEdit("products"), run(req => transaction(() => 
   return { id: info.lastInsertRowid };
 })));
 app.put("/api/products/:id", requireEdit("products"), run(req => {
-  const id = find("products", req.params.id).id, b = req.body || {};
-  const fields = productFields(b),productId=str(b.productId,60)||String(id);
+  const product=find("products",req.params.id),id=product.id,b=req.body||{};
+  const fields=productFields(b,product.image),productId=str(b.productId,60)||String(id);
   check(!db.prepare("SELECT 1 FROM products WHERE company_product_id=? COLLATE NOCASE AND id<>? LIMIT 1").get(productId,id),
     "Product ID already belongs to another product.",409);
   check(!db.prepare("SELECT 1 FROM products WHERE sku=? COLLATE NOCASE AND id<>? LIMIT 1").get(fields[1],id),

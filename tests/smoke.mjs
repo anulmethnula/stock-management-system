@@ -40,7 +40,7 @@ test("Supun branch → GRN → customer delivery → return → audit history", 
     return { data: result, response: res };
   }
   const idOf = async (path, field, body) => (await api(path, "POST", body)).data[field];
-  const snapshot = async () => (await api("/all")).data;
+  const snapshot = async (includeRecentMovements=false) => (await api("/all"+(includeRecentMovements?"?movements=recent":""))).data;
 
   try {
     let online = false;
@@ -70,12 +70,20 @@ test("Supun branch → GRN → customer delivery → return → audit history", 
     // Categories must come from users or their uploaded Excel, not demo defaults.
     assert.equal((await snapshot()).categories.length,0);
     await idOf("/categories","id",{name:"Packaging"});
-    const pid = await idOf("/products", "id", { name: "Paper Box", sku: "BOX-001", category: "Packaging", emoji: "📦", sid: a, unit: "boxes",
+    const testImage="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const pid = await idOf("/products", "id", { name: "Paper Box", sku: "BOX-001", category: "Packaging", emoji: "📦", img:testImage, sid: a, unit: "boxes",
       cost: 100, sell: 150, stock: 0, reorder: 5 });
+    const imagePath=(await snapshot()).products.find(x=>x.id===pid).img;
+    assert.equal(imagePath,"/api/product-images/"+pid,"Main data response uses a lightweight picture URL.");
+    const imageResponse=await fetch("http://127.0.0.1:"+port+imagePath,{headers:{Cookie:cookie}});
+    assert.equal(imageResponse.status,200);
+    assert.equal(imageResponse.headers.get("content-type"),"image/png");
+    assert.ok((await imageResponse.arrayBuffer()).byteLength>0);
     await api("/products","POST",{name:"Paper Box",sku:"BOX-002",category:"Packaging",sid:a,unit:"boxes",cost:100,sell:150,stock:0,reorder:5},409);
     await api("/products","POST",{name:"Missing Code",sku:"",category:"Packaging",sid:a,unit:"pieces",cost:1,sell:2,stock:0,reorder:1},400);
     await api("/adjustments","POST",{pid,change:4,reason:"Prepare edit stock guard test"});
-    await api("/products/"+pid,"PUT",{name:"Paper Box",sku:"BOX-001",category:"Packaging",emoji:"📦",sid:a,unit:"boxes",cost:110,sell:165,stock:999,reorder:6,active:1});
+    await api("/products/"+pid,"PUT",{name:"Paper Box",sku:"BOX-001",category:"Packaging",emoji:"📦",img:imagePath,sid:a,unit:"boxes",cost:110,sell:165,stock:999,reorder:6,active:1});
+    assert.equal((await snapshot()).products.find(x=>x.id===pid).img,imagePath,"Editing an item preserves its existing picture.");
     assert.equal((await snapshot()).products.find(x=>x.id===pid).stock,4,"editing item details must not change stock");
     await api("/adjustments","POST",{pid,change:-4,reason:"Restore test opening stock"});
     // Categories persist, reject case-insensitive duplicates, and cannot be archived while assigned.
@@ -164,7 +172,7 @@ test("Supun branch → GRN → customer delivery → return → audit history", 
     assert.equal(corrected.summary.updateCount,1);
     assert.equal(corrected.summary.stockDelta,0);
     await api("/inventory-import/commit","POST",{token:corrected.token,confirm:true});
-    bulkState=await snapshot();
+    bulkState=await snapshot(true);
     assert.equal(bulkState.products.find(x=>x.id===bulkItem.id).name,"CAMY Updated AC");
     assert.equal(bulkState.products.find(x=>x.id===bulkItem.id).stock,3);
     assert.equal(bulkState.products.find(x=>x.id===bulkItem.id).cost,800);
@@ -376,7 +384,7 @@ test("Supun branch → GRN → customer delivery → return → audit history", 
     assert.equal((await snapshot()).products.find(x => x.id === pid).stock, 1);
     await api("/adjustments", "POST", { pid, change: -10, reason: "Impossible" }, 409);
     await api("/branches/" + b, "DELETE");
-    snap = await snapshot();
+    snap = await snapshot(true);
     assert.equal(snap.branches.find(x => x.id === b).active, 0);
     assert.equal(snap.pos.find(x => x.n === poN).sid, b);
     assert.ok(snap.movements.some(x => x.type === "Delivered to customer" && x.qty < 0));
@@ -441,11 +449,20 @@ test("Supun branch → GRN → customer delivery → return → audit history", 
       const prior=(await api("/stock-history?from=2025-01-31&to=2025-01-31&pid="+pid)).data;
       assert.equal(prior.rows[0].reference,"MIDNIGHT_BEFORE");
       const full=await snapshot();
+      assert.equal(full.movements.length,0,"Normal page refresh should not transfer movement history.");
       assert.equal(full.reportMovements.length,0,"Full movement history should not load on every page.");
       const stockReport=(await api("/reports/stock-summary?pid="+pid)).data;
       const reportRow=stockReport.rows[0];
-      assert.equal(reportRow[7],full.products.find(x=>x.id===pid).stock,"Stock report closing available matches actual stock.");
-      assert.equal(reportRow[10],full.products.find(x=>x.id===pid).damagedStock,"Stock report quarantine matches actual.");
+      const reportProduct=full.products.find(x=>x.id===pid);
+      assert.equal(reportRow[7],reportProduct.stock,"Stock report closing available matches actual stock.");
+      assert.equal(reportRow[10],reportProduct.damagedStock,"Stock report quarantine matches actual.");
+      assert.equal(reportRow[12],reportProduct.cost,"Stock report includes the saved buying price.");
+      assert.equal(reportRow[13],reportProduct.sell,"Stock report includes the saved selling price.");
+      assert.equal(reportRow[16],reportProduct.stock*reportProduct.cost,"Stock report includes closing buying value.");
+      assert.equal(reportRow[17],reportProduct.stock*reportProduct.sell,"Stock report includes closing selling value.");
+      const stockSummary=Object.fromEntries(stockReport.summary);
+      assert.equal(stockSummary["Closing buying value (Rs)"],reportProduct.stock*reportProduct.cost);
+      assert.equal(stockSummary["Closing selling value (Rs)"],reportProduct.stock*reportProduct.sell);
       const movementReport=(await api("/reports/movements?pid="+pid+"&from=2025-02-01&to=2025-02-01")).data;
       assert.equal(movementReport.totalRecords,1011);
       assert.equal(movementReport.rows.length,200);
@@ -477,7 +494,7 @@ test("Supun branch → GRN → customer delivery → return → audit history", 
     assert.equal(restorePreview.summary.updateCount,1);
     assert.equal(restorePreview.summary.stockDelta,-920);
     const restoreResult=(await api("/inventory-import/commit","POST",{token:restorePreview.token,confirm:true})).data;
-    const restoredState=await snapshot(),restored=restoredState.products.find(p=>p.id===restoreId);
+    const restoredState=await snapshot(true),restored=restoredState.products.find(p=>p.id===restoreId);
     assert.equal(restored.active,1);
     assert.equal(restored.stock,10);
     assert.equal(restoredState.products.filter(p=>p.sku==="RESTORE-930").length,1);
@@ -489,7 +506,7 @@ test("Supun branch → GRN → customer delivery → return → audit history", 
       unit:"pieces",cost:1,sell:2,stock:0
     });
     await api("/products/"+archiveId,"DELETE");
-    const afterPermanentDelete=await snapshot();
+    const afterPermanentDelete=await snapshot(true);
     assert.equal(afterPermanentDelete.products.some(p=>p.id===archiveId),false);
     assert.equal(afterPermanentDelete.movements.some(m=>m.pid===archiveId),false);
     const beforeArchive=afterPermanentDelete;

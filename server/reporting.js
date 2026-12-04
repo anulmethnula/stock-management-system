@@ -19,6 +19,7 @@ export function registerReportingRoutes(app,h){
   const num=v=>v&&v!=="all"&&Number.isSafeInteger(Number(v))&&Number(v)>0?Number(v):null;
   const now=()=>new Date().toLocaleString("en-LK",{timeZone:"Asia/Colombo"});
   const dateExpr="date(datetime(m.created_at,'+330 minutes'))";
+  const stockValue=(qty,price)=>Math.round((Number(qty)||0)*(Number(price)||0)*100)/100;
   const moveGroup="CASE WHEN m.event_type LIKE '%reversed%' THEN 'Reversal' WHEN m.event_type='Goods received' THEN 'GRN' WHEN m.event_type LIKE 'Supplier return%' THEN 'Supplier Return' WHEN m.event_type LIKE 'Customer return%' THEN 'Customer Return' WHEN m.event_type='Delivered to customer' THEN 'Delivery' WHEN m.event_type LIKE 'Quarantine%' THEN 'Quarantine' ELSE 'Adjustment' END";
   const moveCols=["Date & Time (SL)","Item","Movement Type","Reference","Available In","Available Out","Quarantine Change","Recorded By"];
   function stockSummary(req){
@@ -46,7 +47,7 @@ export function registerReportingRoutes(app,h){
       "AND event NOT LIKE 'Supplier return%' AND event NOT LIKE 'Customer return%' THEN qty ELSE 0 END) adjustments,",
       "SUM(CASE WHEN current=1 THEN damaged ELSE 0 END) holdChange",
       "FROM timeline GROUP BY pid",
-      ") SELECT p.id,p.name,p.sku,p.category,p.supplier_id sid,p.reorder,p.active,",
+      ") SELECT p.id,p.name,p.sku,p.category,p.supplier_id sid,p.reorder,p.active,p.cost,p.sale_price sell,",
       "COALESCE(t.opening,0) opening,COALESCE(t.openingHold,0) openingHold,",
       "COALESCE(t.received,0) received,COALESCE(t.supplierReturns,0) supplierReturns,",
       "COALESCE(t.deliveries,0) deliveries,COALESCE(t.customerReturns,0) customerReturns,",
@@ -64,16 +65,22 @@ export function registerReportingRoutes(app,h){
          ||(status==="out"&&x.state==="Out of stock")||(status==="archived"&&x.state==="Archived")));
     const rows=selected.map(x=>[
       x.name+" / "+(x.sku||"—"),x.opening,x.received,x.supplierReturns,x.deliveries,x.customerReturns,
-      x.adjustments,x.closing,x.openingHold,x.holdChange,x.closingHold,x.state
+      x.adjustments,x.closing,x.openingHold,x.holdChange,x.closingHold,x.state,
+      x.cost,x.sell,stockValue(x.opening,x.cost),stockValue(x.opening,x.sell),
+      stockValue(x.closing,x.cost),stockValue(x.closing,x.sell)
     ]);
     const summary=[["Items",selected.length],
       ["Opening available",selected.reduce((n,x)=>n+x.opening,0)],
       ["Closing available",selected.reduce((n,x)=>n+x.closing,0)],
-      ["Closing quarantine",selected.reduce((n,x)=>n+x.closingHold,0)]];
+      ["Closing quarantine",selected.reduce((n,x)=>n+x.closingHold,0)],
+      ["Closing buying value (Rs)",stockValue(1,selected.reduce((n,x)=>n+stockValue(x.closing,x.cost),0))],
+      ["Closing selling value (Rs)",stockValue(1,selected.reduce((n,x)=>n+stockValue(x.closing,x.sell),0))]];
     return {title:"Stock Summary Report",columns:[
       "Item / SKU","Opening available","Net received","Net supplier returns",
       "Net deliveries","Net sellable returns","Net adjustments","Closing available",
-      "Opening quarantine","Quarantine change","Closing quarantine","Stock status"
+      "Opening quarantine","Quarantine change","Closing quarantine","Stock status",
+      "Buying price (Rs)","Selling price (Rs)","Opening buying value (Rs)",
+      "Opening selling value (Rs)","Closing buying value (Rs)","Closing selling value (Rs)"
     ],rows,summary,filters:[from&&"From "+from,to&&"To "+to,sid&&"Usual supplier ID: "+sid,pid&&"Item ID: "+pid,status!=="all"&&status].filter(Boolean).join(" · ")||"All records",generated:now()};
   }
   const movementsWhere=req=>{
